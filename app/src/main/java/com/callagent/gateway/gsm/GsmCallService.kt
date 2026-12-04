@@ -3,6 +3,7 @@ package com.callagent.gateway.gsm
 import android.telecom.Call
 import android.telecom.InCallService
 import android.util.Log
+import com.callagent.gateway.service.GatewayService
 
 /**
  * InCallService implementation: intercepts all GSM calls on the device.
@@ -27,6 +28,9 @@ class GsmCallService : InCallService() {
         Log.i(TAG, "Call added: number=$number state=$state")
 
         call.registerCallback(callCallback)
+        // If the gateway came up at boot as systemExempted (call types are
+        // refused from a boot receiver), take the call types now.
+        GatewayService.promoteForCall(this)
         GsmCallManager.onCallAdded(call, this)
     }
 

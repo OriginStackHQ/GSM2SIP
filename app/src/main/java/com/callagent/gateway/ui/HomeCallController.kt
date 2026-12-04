@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.callagent.gateway.R
+import com.callagent.gateway.Storage
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.service.GatewayService
 import java.util.Locale
@@ -88,7 +89,7 @@ class HomeCallController(
         )
         statusPill.contentDescription =
             when { isOnline -> "Online"; connecting -> "Connecting"; else -> "Offline" }
-        val config = activity.getSharedPreferences("gateway", android.content.Context.MODE_PRIVATE)
+        val config = Storage.prefs(activity)
         val tls = config.getBoolean("sip_tls", false)
         tlsBadge.visibility = if (tls) View.VISIBLE else View.GONE
         srtpBadge.visibility = if (tls && config.getBoolean("srtp_enabled", false)) View.VISIBLE else View.GONE
@@ -105,7 +106,7 @@ class HomeCallController(
             // Call monitor: the service has already switched Snoop on for this
             // call (CallOrchestrator), so the button has to say Off from the
             // start.  (Upstream 87246af.)
-            if (!liveCall && activity.getSharedPreferences("gateway", android.content.Context.MODE_PRIVATE)
+            if (!liveCall && Storage.prefs(activity)
                     .getBoolean("call_monitor", false)) {
                 monitoring = true
                 updateMonitorButton()
@@ -182,7 +183,7 @@ class HomeCallController(
      * the same value as Settings → Call monitor.  (Upstream 7316080/01d5786.)
      */
     private fun refreshMonitorBadge() {
-        val on = activity.getSharedPreferences("gateway", android.content.Context.MODE_PRIVATE)
+        val on = Storage.prefs(activity)
             .getBoolean("call_monitor", false)
         val tint = ContextCompat.getColor(
             activity, if (on) R.color.monitor_badge else R.color.text_secondary
@@ -197,7 +198,7 @@ class HomeCallController(
 
     /** Badge tap: flip Call monitor, and take the call in progress with it. */
     private fun toggleCallMonitor() {
-        val prefs = activity.getSharedPreferences("gateway", android.content.Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(activity)
         val on = !prefs.getBoolean("call_monitor", false)
         prefs.edit().putBoolean("call_monitor", on).apply()
         // Here, not in refreshMonitorBadge: that runs on every status update

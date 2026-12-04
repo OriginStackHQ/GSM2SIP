@@ -14,10 +14,12 @@ import android.telecom.CallAudioState
 import android.telecom.InCallService
 import android.telecom.TelecomManager
 import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.util.Log
 import com.callagent.gateway.DeviceProfile
 import com.callagent.gateway.OwnNumber
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.Storage
 
 /**
  * GSM call manager: answers/makes/hangs up GSM calls, tracks state.
@@ -376,6 +378,116 @@ object GsmCallManager {
         }
     }
 
+    /**
+     * The subscription a telephony PhoneAccount belongs to, or
+     * INVALID_SUBSCRIPTION_ID.
+     *
+     * TelephonyManager.getSubscriptionId(PhoneAccountHandle) exists from API 30
+     * and this app's minSdk is 31, so the direct call is always available.
+     */
+    @SuppressLint("MissingPermission")
+    fun subscriptionIdOf(context: Context, account: PhoneAccountHandle): Int {
+        val invalid = SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        return try {
+            context.getSystemService(TelephonyManager::class.java).getSubscriptionId(account)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Could not resolve subscription for phone account: ${e.message}")
+            invalid
+        }
+    }
+
+    /** The call-capable accounts that belong to an active SIM. */
+    @SuppressLint("MissingPermission")
+    private fun simPhoneAccounts(context: Context, telecom: TelecomManager): List<PhoneAccountHandle> {
+        return try {
+            telecom.callCapablePhoneAccounts.filter {
+                subscriptionIdOf(context, it) != SubscriptionManager.INVALID_SUBSCRIPTION_ID
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enumerate SIM phone accounts: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * Resolve an outbound caller ID to the PhoneAccount belonging to that SIM.
+     * The configured own_number_slot_N values are deliberately used instead
+     * of the number reported by the SIM: carriers often leave line1Number
+     * blank or expose it in a different format.
+     */
+    @SuppressLint("MissingPermission")
+    private fun findPhoneAccountForCid(
+        context: Context,
+        telecom: TelecomManager,
+        outboundCid: String
+    ): PhoneAccountHandle? {
+        val prefs = Storage.prefs(context)
+        val configuredFallback = prefs.getString("own_number", "")?.trim().orEmpty()
+        val accounts = try {
+            telecom.callCapablePhoneAccounts
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enumerate phone accounts: ${e.message}")
+            return null
+        }
+
+        val sm = context.getSystemService(SubscriptionManager::class.java)
+        // The legacy own_number value was assigned to the lowest active slot
+        // when the per-SIM fields were introduced.  Do not apply it to every
+        // account on a dual-SIM phone, or an unset slot could steal the match.
+        val lowestActiveSlot = try {
+            sm.activeSubscriptionInfoList
+                ?.map { it.simSlotIndex }
+                ?.filter { it >= 0 }
+                ?.minOrNull()
+        } catch (_: Exception) {
+            null
+        }
+        val matches = mutableListOf<PhoneAccountHandle>()
+        for (account in accounts) {
+            val subId = subscriptionIdOf(context, account)
+            if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) continue
+
+            val slot = try {
+                sm.getActiveSubscriptionInfo(subId)?.simSlotIndex ?: -1
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not resolve SIM slot for subscription $subId: ${e.message}")
+                -1
+            }
+            if (slot < 0) continue
+
+            val slotNumber = prefs.getString("own_number_slot_$slot", "")
+                ?.trim()
+                ?.ifEmpty { null }
+            val configured = slotNumber ?: if (accounts.size == 1 || slot == lowestActiveSlot) {
+                configuredFallback
+            } else {
+                ""
+            }
+            if (configured.isNotEmpty() && samePhoneNumber(outboundCid, configured)) {
+                Log.i(TAG, "Outbound CID $outboundCid matched SIM slot $slot (subscription $subId)")
+                matches += account
+            } else {
+                Log.d(TAG, "SIM slot $slot candidate number=${configured.ifEmpty { "unset" }} did not match CID $outboundCid")
+            }
+        }
+        if (matches.size != 1) {
+            Log.w(TAG, "Outbound CID $outboundCid matched ${matches.size} SIM accounts; cannot select a unique SIM")
+            return null
+        }
+        return matches.single()
+    }
+
+    private fun samePhoneNumber(first: String, second: String): Boolean {
+        val a = first.filter(Char::isDigit)
+        val b = second.filter(Char::isDigit)
+        if (a.length < 10 || b.length < 10) return false
+        if (a == b) return true
+        // US national numbers may be configured with or without +1.  Do not
+        // match arbitrary last-seven/last-ten digits across other countries.
+        return (a.length == 11 && a.startsWith('1') && a.drop(1) == b) ||
+            (b.length == 11 && b.startsWith('1') && b.drop(1) == a)
+    }
+
     /** Music volume percent — from device profile. */
     /**
      * Manual trim on the agent's level into the GSM uplink, -3..+3, 0 being
@@ -445,7 +557,7 @@ object GsmCallManager {
                     service.setAudioRoute(CallAudioState.ROUTE_SPEAKER)
                 }
 
-                if (profile.silenceLocalAudio) {
+                if (profile.silenceLocalAudio || profile.muteUplinkMic) {
                     // Mute through Telecom as well as AudioManager.  Telecom
                     // owns the call's mute state and re-applies it whenever the
                     // audio route changes, so an AudioManager-only mute can be
@@ -467,8 +579,11 @@ object GsmCallManager {
                     // holding a mute left by an earlier call, so clear it.
                     // Profiles that silence the handset re-mute in
                     // enforceVolumes() immediately below.
-                    if (!profile.silenceLocalAudio) {
+                    if (!profile.silenceLocalAudio && !profile.muteUplinkMic) {
                         am.isMicrophoneMute = false
+                    } else if (profile.muteUplinkMic) {
+                        am.isMicrophoneMute = true
+                        appLog("Uplink mic muted via AudioManager")
                     }
                     enforceVolumes(am)
 

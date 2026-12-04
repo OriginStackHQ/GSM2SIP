@@ -7,7 +7,9 @@ import android.telecom.TelecomManager
 import android.telephony.SubscriptionManager
 import android.util.Log
 import com.callagent.gateway.OwnNumber
+import com.callagent.gateway.RecordAudioOp
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.Storage
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.rtp.RtpPacket
 import com.callagent.gateway.rtp.SrtpContext
@@ -775,7 +777,7 @@ class CallOrchestrator(
             Log.w(TAG, "Bridge torn down during RTP start — stopping orphaned session")
             session.stop()
             if (activeRtpSession === session) activeRtpSession = null
-        } else if (context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+        } else if (Storage.prefs(context)
                 .getBoolean("call_monitor", false)) {
             // Settings → Call monitor (upstream 87246af, 1.3.11): every call
             // starts on Snoop.
@@ -909,8 +911,8 @@ class CallOrchestrator(
             val probe = RootShell.execForOutput(
                 "appops get ${uidProbe}$pkg RECORD_AUDIO 2>&1"
             )
-            if (RootShell.recordAudioAllowed(probe)) {
-                Log.i(TAG, "appops RECORD_AUDIO mode=${RootShell.recordAudioMode(probe)} — skipping grant")
+            if (RecordAudioOp.satisfied(probe)) {
+                Log.i(TAG, "appops RECORD_AUDIO already allow — skipping grant")
                 return
             }
             Log.w(TAG, "appops RECORD_AUDIO not allowed [$probe] — granting")
@@ -932,7 +934,7 @@ class CallOrchestrator(
                 "appops get ${uidProbe}$pkg RECORD_AUDIO 2>&1"
             )
             val elapsed = System.currentTimeMillis() - t0
-            val allowed = RootShell.recordAudioAllowed(result)
+            val allowed = RecordAudioOp.afterGrant(result)
             Log.i(TAG, "appops RECORD_AUDIO: [$result] ok=$allowed (${elapsed}ms)")
 
             if (!allowed) {

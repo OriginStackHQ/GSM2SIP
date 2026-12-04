@@ -19,6 +19,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.callagent.gateway.OwnNumber
 import com.callagent.gateway.R
+import com.callagent.gateway.Storage
 import com.callagent.gateway.service.CallLogStore
 import com.callagent.gateway.service.GatewayService
 
@@ -99,7 +100,7 @@ class ConfigController(
     }
 
     fun open() {
-        val prefs = activity.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(activity)
         activity.findViewById<EditText>(R.id.etCfgServer).setText(prefs.getString("server", ""))
         activity.findViewById<EditText>(R.id.etCfgPort).setText(prefs.getInt("port", 5060).toString())
         activity.findViewById<EditText>(R.id.etCfgUser).setText(prefs.getString("user", ""))
@@ -232,7 +233,7 @@ class ConfigController(
             Toast.makeText(activity, "Server and username are required", Toast.LENGTH_LONG).show()
             return
         }
-        activity.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+        Storage.prefs(activity).edit()
             .putString("server", server)
             .putInt("port", port)
             .putString("user", user)

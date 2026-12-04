@@ -12,6 +12,8 @@ import android.net.Uri
 import android.app.role.RoleManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.telecom.TelecomManager
@@ -174,16 +176,50 @@ class MainActivity : AppCompatActivity() {
 
     private fun autoStartGateway() {
         if (running) return
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
+        val prefs = Storage.prefs(this)
         if (!prefs.getBoolean("autoconnect", true)) return
         val server = prefs.getString("server", "") ?: ""
         val user = prefs.getString("user", "") ?: ""
         if (server.isEmpty() || user.isEmpty()) return
         val port = prefs.getInt("port", 5060)
         val pass = prefs.getString("pass", "") ?: ""
+        if (GatewayService.running && GatewayService.startedBeforeUnlock) {
+            restartWithMicAccess(server, port, user, pass)
+            return
+        }
         GatewayService.start(this, server, port, user, pass)
         running = true
         logController.append("Auto-starting gateway: $user@$server:$port")
+    }
+
+    /**
+     * The service was started before the first unlock, from the background,
+     * so Android gave it no microphone capability and AudioRecord capture
+     * reads zeros.  Start it again now, while this activity is in the
+     * foreground — unless a call is up, in which case the next time the app
+     * is opened will do it.
+     */
+    private fun restartWithMicAccess(server: String, port: Int, user: String, pass: String) {
+        if (GatewayService.callInProgress()) {
+            logController.append("Gateway started before unlock; call in progress, restart it later for mic access")
+            return
+        }
+        logController.append("Gateway started before unlock: restarting it once for microphone access")
+        GatewayService.stop(this)
+        running = true
+        val handler = Handler(Looper.getMainLooper())
+        var waitedMs = 0L
+        handler.post(object : Runnable {
+            override fun run() {
+                if (GatewayService.running && waitedMs < 5_000) {
+                    waitedMs += 200
+                    handler.postDelayed(this, 200)
+                    return
+                }
+                GatewayService.start(this@MainActivity, server, port, user, pass)
+                logController.append("Gateway restarted: $user@$server:$port")
+            }
+        })
     }
 
     // ── Tab Navigation ───────────────────────────────────

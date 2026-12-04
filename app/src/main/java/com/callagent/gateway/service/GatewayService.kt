@@ -14,6 +14,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.telephony.TelephonyManager
@@ -27,7 +28,9 @@ import com.callagent.gateway.BuildConfig
 import com.callagent.gateway.MainActivity
 import com.callagent.gateway.OwnNumber
 import com.callagent.gateway.R
+import com.callagent.gateway.RecordAudioOp
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.Storage
 import com.callagent.gateway.bridge.CallOrchestrator
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.net.StunClient
@@ -323,6 +326,10 @@ class GatewayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
+        instance = this
+        startedBeforeUnlock =
+            getSystemService(android.os.UserManager::class.java)?.isUserUnlocked == false
         createNotificationChannel()
         registerNetworkCallback()
         RootShell.init()
@@ -415,6 +422,35 @@ class GatewayService : Service() {
         }
     }
 
+    /** Foreground-service types currently held; 0 before the first call. */
+    @Volatile private var fgsTypes = 0
+
+    /**
+     * Enter (or stay in) the foreground with the call types if Android allows
+     * it, else as systemExempted.
+     *
+     * Android 15+ refuses phoneCall/microphone foreground services started
+     * from a boot receiver, and before the first unlock there is no UI to
+     * start from instead.  The gateway only needs to stay alive and
+     * registered until a call comes in; [promoteForCall] retries the call
+     * types then, when Telecom has bound our InCallService (an exempt start).
+     */
+    private fun goForeground(n: Notification, promote: Boolean = false) {
+        for (types in fgsTypesToTry(fgsTypes, promote, Build.VERSION.SDK_INT)) {
+            try {
+                startForeground(activeNotificationId(), n, types)
+                if (types != fgsTypes) {
+                    Log.i(TAG, "Foreground service types now 0x${Integer.toHexString(types)}")
+                    broadcastLog("Foreground: ${fgsTypesName(types)}")
+                }
+                fgsTypes = types
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "startForeground(${fgsTypesName(types)}) refused: ${e.message}")
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         clearStaleInitializing()
         if (intent?.action in setOf(ACTION_SMS_SEND, ACTION_SMS_REPORT, ACTION_SMS_FLUSH) &&
@@ -445,19 +481,22 @@ class GatewayService : Service() {
                 }
             }
             ACTION_APPLY_CONFIG -> applyConfigChange()
+            ACTION_PROMOTE -> if (fgsTypes != 0 && fgsTypes != CALL_FGS_TYPES) {
+                goForeground(buildNotification(notifState), promote = true)
+            }
             ACTION_SMS_SEND -> {
-                startForeground(activeNotificationId(), buildNotification(notifState))
+                goForeground(buildNotification(notifState))
                 dispatchOutbox()
             }
             ACTION_SMS_REPORT -> {
-                startForeground(activeNotificationId(), buildNotification(notifState))
+                goForeground(buildNotification(notifState))
                 reportOutbox(intent.getStringExtra(EXTRA_SMS_ID))
             }
             ACTION_SMS_FLUSH -> {
                 // Started with startForegroundService() from the SMS receiver,
                 // so the foreground promise has to be honoured — with the
                 // notification it already has, not a new one.
-                startForeground(activeNotificationId(), buildNotification(notifState))
+                goForeground(buildNotification(notifState))
                 flushSmsQueue("received")
             }
             ACTION_MUTE_AGENT -> {
@@ -527,7 +566,9 @@ class GatewayService : Service() {
      * nothing until the next restart.
      */
     private fun applyConfigChange() {
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
+        val prefs = Storage.prefs(this)
+        // Battery protection is independent of SIP validity, so refresh it
+        // before checking whether the SIP fields are complete.
         // Re-post first, so toggling the status bar setting takes effect now
         // rather than at the next restart -- the channel is chosen when the
         // notification is built.  Done before the validity check below, since
@@ -538,7 +579,7 @@ class GatewayService : Service() {
         // nothing until the service happened to restart.  Measured both ways
         // -- quiet to normal and back -- and neither moved without this.
         runCatching {
-            startForeground(activeNotificationId(), buildNotification(notifState))
+            goForeground(buildNotification(notifState))
             cancelStaleNotification()
         }.onFailure { Log.w(TAG, "Could not re-post notification: ${it.message}") }
         thread(name = "notif-visibility") {
@@ -691,14 +732,19 @@ class GatewayService : Service() {
             Log.w(TAG, "Dropping queued SMS ${sms.id}: from/to must be +E.164")
             return 400
         }
-        val targetUri = "sip:$cfgUser@$cfgServer"
+        val configuredOwn = ownNumberForSub(sms.subId)
+        val target = sms.to.ifEmpty { configuredOwn }.ifEmpty { cfgUser }
+        val targetUri = "sip:$target@$cfgServer"
         val headers = mutableListOf(
             "X-SMS-Id: ${sms.id}",
             "X-SMS-From: ${sms.from}",
-            "X-SMS-To: ${sms.to}",
+            "X-SMS-To: $target",
             "X-SMS-Received: ${smsTimeFormat.format(java.util.Date(sms.receivedAt))}",
             "X-SMS-Parts: ${sms.parts}"
         )
+        if (sms.subId >= 0) headers += "X-SMS-Sim-Sub: ${sms.subId}"
+        if (sms.slot >= 0) headers += "X-SMS-Sim-Slot: ${sms.slot}"
+        if (sms.carrier.isNotEmpty()) headers += "X-SMS-Sim-Carrier: ${sms.carrier}"
         if (sms.attempts > 0) headers += "X-SMS-Attempt: ${sms.attempts + 1}"
         return sip.sendSipMessage(
             targetUri = targetUri,
@@ -736,7 +782,7 @@ class GatewayService : Service() {
         // Hebrew or Arabic message that would have arrived intact into a row
         // of '?', so it is sent through unchanged even with the setting on.
         val rawText = msg.body
-        val foldToAscii = getSharedPreferences("gateway", MODE_PRIVATE)
+        val foldToAscii = Storage.prefs(this)
             .getBoolean("translit_ascii", false)
         val folded =
             if (foldToAscii) com.callagent.gateway.sms.Transliterate.toAsciiOrNull(rawText) else null
@@ -962,6 +1008,27 @@ class GatewayService : Service() {
     }
 
     /**
+     * The gateway's own number for the SIM that carried this message.
+     *
+     * With one SIM this is just own_number.  With more than one it has to be
+     * the number of the SIM the message actually arrived on or left by, or
+     * the server maps it to the wrong assistant -- both SIMs reach the same
+     * gateway, and only the number distinguishes them.  Falls back to the
+     * single legacy value whenever the SIM cannot be resolved.
+     */
+    private fun ownNumberForSub(subId: Int): String {
+        val prefs = Storage.prefs(this)
+        val fallback = prefs.getString("own_number", "")?.trim().orEmpty()
+        if (subId < 0) return fallback
+        val slot = runCatching {
+            getSystemService(android.telephony.SubscriptionManager::class.java)
+                ?.getActiveSubscriptionInfo(subId)?.simSlotIndex
+        }.getOrNull() ?: return fallback
+        return prefs.getString("own_number_slot_$slot", "")?.trim()
+            ?.ifEmpty { null } ?: fallback
+    }
+
+    /**
      * Clear the unread state on the default SMS app's copy of inbound
      * messages.
      *
@@ -1012,6 +1079,8 @@ class GatewayService : Service() {
             broadcastLog("SMS report $event for ${sms.id} deferred — not registered")
             return false
         }
+        val prefs = Storage.prefs(this)
+        val own = ownNumberForSub(sms.subId).ifEmpty { cfgUser }
         val source = sms.from
         if (!OwnNumber.isE164(source) || !OwnNumber.isE164(sms.to)) {
             Log.w(TAG, "Not sending report ${sms.id}: from/to must be +E.164")
@@ -1056,7 +1125,7 @@ class GatewayService : Service() {
         // still JSON for anyone who wants to parse it, but every field is in
         // an X-SMS-* header too, so PJSIP_HEADER(read,...) alone is enough.
         val code = sip.sendSipMessage(
-            targetUri = "sip:$cfgUser@$cfgServer",
+            targetUri = "sip:$own@$cfgServer",
             fromUser = cfgUser,
             body = body,
             extraHeaders = headers,
@@ -1143,10 +1212,9 @@ class GatewayService : Service() {
         currentCallStart = 0L
         currentAttemptStart = 0L
 
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
+        val prefs = Storage.prefs(this)
         val server = intent?.getStringExtra(EXTRA_SERVER) ?: prefs.getString("server", "") ?: ""
-        val port = intent?.getIntExtra(EXTRA_PORT, prefs.getInt("port", 5060))
-            ?: prefs.getInt("port", 5060)
+        val port = intent?.getIntExtra(EXTRA_PORT, 5060) ?: prefs.getInt("port", 5060)
         val username = intent?.getStringExtra(EXTRA_USER) ?: prefs.getString("user", "") ?: ""
         val password = intent?.getStringExtra(EXTRA_PASS) ?: prefs.getString("pass", "") ?: ""
 
@@ -1174,15 +1242,7 @@ class GatewayService : Service() {
         cfgPass = password
 
         notifStatusText = "Connecting"
-        // minSdk 31 >= API 29, so the typed overload (and its
-        // foregroundServiceType declaration) is the only path; the untyped
-        // one is dead code below Android 10.
-        startForeground(
-            activeNotificationId(),
-            buildNotification(NotifState.WARN, "Connecting"),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        )
+        goForeground(buildNotification(NotifState.WARN, "Connecting"))
         acquireLocks()
         initializing.set(true)
         initializingSince = System.currentTimeMillis()
@@ -1242,7 +1302,7 @@ class GatewayService : Service() {
         // SIP server on the same network needs no public address at all —
         // advertising one there would point the server at the far side of a
         // NAT it never has to cross.
-        val useStun = getSharedPreferences("gateway", MODE_PRIVATE)
+        val useStun = Storage.prefs(this)
             .getBoolean("use_stun", true)
         val stunResult = if (!useStun) null else try {
             StunClient.discover(network = activeNetwork)
@@ -1269,7 +1329,7 @@ class GatewayService : Service() {
         // TLS protects signalling only: REGISTER, INVITE and the SMS bodies
         // in MESSAGE.  RTP is deliberately left alone, so call audio is no
         // more or less private than it was on UDP.
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
+        val prefs = Storage.prefs(this)
         val useTls = prefs.getBoolean("sip_tls", false)
         if (useTls) broadcastLog("SIP transport: TLS to $cfgServer:$cfgPort")
 
@@ -1468,6 +1528,9 @@ class GatewayService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
+        if (instance === this) instance = null
+        startedBeforeUnlock = false
         unregisterNetworkCallback()
         stopGateway()
         super.onDestroy()
@@ -1805,10 +1868,9 @@ class GatewayService : Service() {
                 "appops get ${uidFlag}$pkg RECORD_AUDIO 2>&1"
             )
             val elapsed = System.currentTimeMillis() - t0
-            val allowed = RootShell.recordAudioAllowed(result)
-            val mode = RootShell.recordAudioMode(result)
-            Log.i(TAG, "appops RECORD_AUDIO: [$result] mode=$mode ok=$allowed (${elapsed}ms)")
-            broadcastLog("appops RECORD_AUDIO: mode=$mode ok=$allowed (${elapsed}ms)")
+            val allowed = RecordAudioOp.afterGrant(result)
+            Log.i(TAG, "appops RECORD_AUDIO: [$result] ok=$allowed (${elapsed}ms)")
+            broadcastLog("appops RECORD_AUDIO: ok=$allowed (${elapsed}ms)")
 
             if (!allowed) {
                 val fb = RootShell.execForOutput(
@@ -1863,6 +1925,63 @@ class GatewayService : Service() {
         const val NOTIFICATION_ID = 1
         /** Same notification, silent channel — see [activeNotificationId]. */
         const val NOTIFICATION_ID_QUIET = 2
+        const val ACTION_PROMOTE = "com.callagent.gateway.PROMOTE_FGS"
+
+        /** True between onCreate and onDestroy. */
+        @Volatile var running = false
+            private set
+
+        /**
+         * This instance was created before the first unlock (from
+         * LOCKED_BOOT_COMPLETED).  Android 12+ gives a foreground service
+         * started from the background no microphone capability, for its whole
+         * lifetime, so AudioRecord capture reads zeros until the service is
+         * started again while the app is in the foreground; MainActivity does
+         * that once after the unlock.
+         */
+        @Volatile var startedBeforeUnlock = false
+            private set
+
+        @Volatile private var instance: GatewayService? = null
+
+        /** A call is being set up or bridged right now. */
+        fun callInProgress(): Boolean {
+            val state = instance?.orchestrator?.bridgeState ?: return false
+            return state != CallOrchestrator.BridgeState.IDLE
+        }
+
+        val CALL_FGS_TYPES =
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+
+        /** The type sets [goForeground] tries, in order.  Keeps what it has
+         *  unless asked to promote; falls back to systemExempted (API 34+). */
+        fun fgsTypesToTry(current: Int, promote: Boolean, sdk: Int): List<Int> {
+            val exempt = if (sdk >= 34) listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                         else emptyList()
+            return if (current != 0 && !promote) listOf(current)
+                   else (listOf(CALL_FGS_TYPES) + exempt).distinct()
+        }
+
+        fun fgsTypesName(types: Int): String = when (types) {
+            CALL_FGS_TYPES -> "phoneCall|microphone"
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED -> "systemExempted"
+            else -> "0x${Integer.toHexString(types)}"
+        }
+
+        /** A call is arriving: retry the call FGS types if the service had to
+         *  fall back at boot.  The InCallService binding makes this an allowed
+         *  start.  No-op when the service is not running. */
+        fun promoteForCall(context: Context) {
+            if (!running) return
+            try {
+                context.startService(Intent(context, GatewayService::class.java)
+                    .setAction(ACTION_PROMOTE))
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not promote gateway service: ${e.message}")
+            }
+        }
+
         const val ACTION_START = "com.callagent.gateway.START"
         const val ACTION_STOP = "com.callagent.gateway.STOP"
         const val ACTION_RELOAD_STATS = "com.callagent.gateway.RELOAD_STATS"

@@ -13,9 +13,11 @@ import android.media.MediaRecorder
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.callagent.gateway.DeviceProfile
+import com.callagent.gateway.RecordAudioOp
 import com.callagent.gateway.RootCapture
 import com.callagent.gateway.RootPcmRoute
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.Storage
 import com.callagent.gateway.gsm.GsmCallManager
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -220,7 +222,7 @@ class RtpSession(
         try {
             socket = DatagramSocket(null).apply {
                 reuseAddress = true
-                bind(InetSocketAddress(localPort))
+                bind(InetSocketAddress(this@RtpSession.localPort))
                 soTimeout = 100
                 receiveBufferSize = 262144
             }
@@ -872,6 +874,8 @@ class RtpSession(
             return
         }
         Log.i(TAG, "Stopping RTP session on port $localPort")
+        try { capDump?.close() } catch (_: Exception) {}
+        try { playDump?.close() } catch (_: Exception) {}
 
         setMonitorEnabled(false)
 
@@ -974,6 +978,17 @@ class RtpSession(
     // Threshold is device-specific (modem DSP noise floor varies).
     private val noiseGateThreshold get() = profile.noiseGateThreshold
 
+    // Raw PCM dump for diagnosing audio by ear or by analysis.  Opt-in:
+    // only when files/dump_audio exists.  Overwritten every call.
+    private val dumpDir = java.io.File(Storage.filesDir(context), "dump")
+    private val dumpOn = java.io.File(Storage.filesDir(context), "dump_audio").exists()
+    private val capDump: java.io.OutputStream? = if (dumpOn) try {
+        dumpDir.mkdirs(); java.io.BufferedOutputStream(java.io.FileOutputStream(java.io.File(dumpDir, "cap.raw")))
+    } catch (_: Exception) { null } else null
+    private val playDump: java.io.OutputStream? = if (dumpOn) try {
+        java.io.BufferedOutputStream(java.io.FileOutputStream(java.io.File(dumpDir, "play.raw")))
+    } catch (_: Exception) { null } else null
+
     // Diagnostic counters: track how frames are classified for stats logging
     @Volatile private var echoGatedFrames = 0L
     @Volatile private var noiseGatedFrames = 0L
@@ -1065,6 +1080,7 @@ class RtpSession(
                 // (HAL/modem not providing audio).  If rawCaptureRms>0 but
                 // captureRms=0, the echo gate is suppressing.
                 rawCaptureRms = pcmRms(pcmBuf)
+                capDump?.let { try { it.write(pcmBuf, 0, read) } catch (_: Exception) {} }
                 if (monitorTrack != null) lastCallerFrame = pcmBuf.copyOf()
 
                 // Silence detection: only count during non-echo periods (when
@@ -1148,6 +1164,7 @@ class RtpSession(
                 break
             }
             rawCaptureRms = pcmRms(pcmBuf)
+            capDump?.let { try { it.write(pcmBuf) } catch (_: Exception) {} }
             if (monitorTrack != null) lastCallerFrame = pcmBuf.copyOf()
             try {
                 gateEncodeAndSend(pcmBuf, pcmBuf.size, defaultRemoteInet)
@@ -1867,6 +1884,7 @@ class RtpSession(
                 }
                 playbackRms = if (playbackGain > 1) pcmRms(pcm) else rawRms
                 feedMonitor(pcm)
+                playDump?.let { try { it.write(pcm) } catch (_: Exception) {} }
                 val out = if (playbackChannels == 2) monoToStereo(pcm) else pcm
                 writePlaybackOut(track, out)
                 playbackFrames++
@@ -2083,11 +2101,8 @@ class RtpSession(
             val probe = RootShell.execForOutput(
                 "appops get ${uidProbe}$pkg RECORD_AUDIO 2>&1"
             )
-            if (RootShell.recordAudioAllowed(probe)) {
-                // The mode, not the word "allow": from API 36 it stays
-                // "foreground" and a capture drop is a capability problem, not
-                // a revoked grant, so this line is where you look first.
-                Log.d(TAG, "appops RECORD_AUDIO mode=${RootShell.recordAudioMode(probe)} — nothing to re-grant")
+            if (RecordAudioOp.satisfied(probe)) {
+                Log.d(TAG, "appops RECORD_AUDIO still allow — nothing to do")
                 return
             }
             Log.w(TAG, "appops RECORD_AUDIO not allowed [$probe] — re-granting")
@@ -2113,7 +2128,7 @@ class RtpSession(
                 "appops get ${uidProbe}$pkg RECORD_AUDIO 2>&1"
             )
             val elapsed = System.currentTimeMillis() - t0
-            val allowed = RootShell.recordAudioAllowed(result)
+            val allowed = RecordAudioOp.afterGrant(result)
             Log.i(TAG, "appops re-assert: [$result] ok=$allowed (${elapsed}ms)")
 
             if (!allowed) {
@@ -2171,10 +2186,10 @@ class RtpSession(
      * cost on the call path.  Left switchable for the next unknown device:
      *
      *   adb shell su -c "am broadcast ..."  — or simply set the pref:
-     *   getSharedPreferences("gateway", 0).edit().putBoolean("audio_diag", true)
+     *   Storage.prefs(context).edit().putBoolean("audio_diag", true)
      */
     private fun audioDiagnosticsEnabled(): Boolean = try {
-        context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+        Storage.prefs(context)
             .getBoolean("audio_diag", false)
     } catch (_: Exception) { false }
 

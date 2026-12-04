@@ -1,6 +1,7 @@
 package com.callagent.gateway.sms
 
 import android.content.Context
+import com.callagent.gateway.Storage
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -128,7 +129,7 @@ object SmsOutbox {
     }
 
     private fun read(context: Context): List<OutboundSms> {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(context, PREFS)
         val arr = JSONArray(prefs.getString(KEY, "[]"))
         return (0 until arr.length()).mapNotNull { i ->
             runCatching { fromJson(arr.getJSONObject(i)) }.getOrNull()
@@ -138,7 +139,7 @@ object SmsOutbox {
     private fun write(context: Context, list: List<OutboundSms>) {
         val arr = JSONArray()
         list.forEach { arr.put(toJson(it)) }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        Storage.prefs(context, PREFS)
             .edit().putString(KEY, arr.toString()).commit()
     }
 

@@ -5,6 +5,7 @@ import android.os.Build
 import android.util.Log
 import com.callagent.gateway.BuildConfig
 import com.callagent.gateway.OwnNumber
+import com.callagent.gateway.Storage
 import com.callagent.gateway.gsm.GsmCallManager
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -117,7 +118,7 @@ object GatewayAnnouncement {
      * otherwise see every upgrade as a new gateway.
      */
     private fun installId(context: Context): String {
-        val prefs = context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(context)
         prefs.getString(KEY_INSTALL_ID, null)?.takeIf { it.isNotBlank() }?.let { return it }
         val id = java.util.UUID.randomUUID().toString()
         prefs.edit().putString(KEY_INSTALL_ID, id).apply()

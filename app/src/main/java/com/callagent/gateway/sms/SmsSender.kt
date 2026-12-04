@@ -6,6 +6,7 @@ import android.content.Intent
 import android.telephony.SmsManager
 import android.util.Log
 import com.callagent.gateway.OwnNumber
+import com.callagent.gateway.Storage
 
 /**
  * Hands an outbound SMS to the modem and keeps the paperwork straight.
@@ -52,7 +53,7 @@ object SmsSender {
     private val requestCodeSeq = java.util.concurrent.atomic.AtomicInteger(-1)
 
     private fun nextRequestCode(context: Context): Int {
-        val prefs = context.getSharedPreferences("sms_pending", Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(context, "sms_pending")
         val seq = requestCodeSeq
         if (seq.get() < 0) {
             // Seed from the persisted counter, one ahead of anything already

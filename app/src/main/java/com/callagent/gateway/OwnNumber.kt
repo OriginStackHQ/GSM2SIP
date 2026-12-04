@@ -257,8 +257,7 @@ object OwnNumber {
                 candidateDigits.endsWith(targetNational))
     }
 
-    private fun prefs(context: Context) =
-        context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+    private fun prefs(context: Context) = Storage.prefs(context)
 
     /**
      * Whether [subId] identifies a subscription that can be queried.

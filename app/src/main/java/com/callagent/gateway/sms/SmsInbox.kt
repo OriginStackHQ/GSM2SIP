@@ -1,6 +1,7 @@
 package com.callagent.gateway.sms
 
 import android.content.Context
+import com.callagent.gateway.Storage
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -44,7 +45,7 @@ object SmsInbox {
 
     @Synchronized
     fun add(context: Context, sms: InboundSms) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(context, PREFS)
         val arr = JSONArray(prefs.getString(KEY, "[]"))
         arr.put(toJson(sms))
         while (arr.length() > MAX_PENDING) arr.remove(0)
@@ -53,7 +54,7 @@ object SmsInbox {
 
     @Synchronized
     fun pending(context: Context): List<InboundSms> {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(context, PREFS)
         val arr = JSONArray(prefs.getString(KEY, "[]"))
         return (0 until arr.length()).mapNotNull { i ->
             runCatching { fromJson(arr.getJSONObject(i)) }.getOrNull()
@@ -63,7 +64,7 @@ object SmsInbox {
     /** Drop one message — called only after the server has accepted or given up on it. */
     @Synchronized
     fun remove(context: Context, id: String) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(context, PREFS)
         val arr = JSONArray(prefs.getString(KEY, "[]"))
         val kept = JSONArray()
         for (i in 0 until arr.length()) {
@@ -77,7 +78,7 @@ object SmsInbox {
      *  as such rather than just retried forever in silence. */
     @Synchronized
     fun markAttempt(context: Context, id: String) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = Storage.prefs(context, PREFS)
         val arr = JSONArray(prefs.getString(KEY, "[]"))
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue

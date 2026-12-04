@@ -22,6 +22,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.Storage
 
 /** Owns the network status cards and the mobile/Wi-Fi diagnostics dialog. */
 class NetworkInfoController(private val activity: AppCompatActivity) {
@@ -159,7 +160,7 @@ class NetworkInfoController(private val activity: AppCompatActivity) {
                 }
                 append("\n— reachability —\n")
                 if (gateway.isNotEmpty()) append("Router  : ${pingAvg(gateway)}\n")
-                val server = activity.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+                val server = Storage.prefs(activity)
                     .getString("server", "") ?: ""
                 if (server.isNotEmpty()) append("SIP srv : ${pingAvg(server)}  ($server)\n")
             }
