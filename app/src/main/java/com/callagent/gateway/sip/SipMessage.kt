@@ -304,7 +304,7 @@ object SipBuilder {
             append("From: <sip:$username@$localIp>;tag=${tag()}\r\n")
             append("Call-ID: $callId\r\n")
             append("CSeq: $cseq REGISTER\r\n")
-            append("Contact: <sip:$username@$localIp:$localPort$contactParam>;expires=120\r\n")
+            append("Contact: <sip:$username@$localIp:$localPort$contactParam>;expires=600\r\n")
             if (auth != null) append(auth)
             append("Content-Length: 0\r\n\r\n")
         }

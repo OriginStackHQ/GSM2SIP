@@ -299,7 +299,7 @@ back to the HAL, which on this phone means no call audio).
 ## Download
 
 Prebuilt APK and Magisk module:
-**[github.com/TechThrives/GSM2SIP/releases](https://github.com/TechThrives/GSM2SIP/releases)**
+**[github.com/OriginStackHQ/GSM2SIP/releases](https://github.com/OriginStackHQ/GSM2SIP/releases)**
 
 Install the Magisk module — it carries the APK as a privileged system app.
 Building from source is only needed to change something; see below.
@@ -384,7 +384,7 @@ minimum a server has to provide:
 
 | Requirement | Value |
 |---|---|
-| Registration | digest auth; the gateway registers as a single contact (`expires=120`, refreshed every 60 s) |
+| Registration | digest auth; the gateway registers as a single contact (`expires=600`, refreshed every 60 s) |
 | Codec | `G.722` (payload `9`); `101` telephone-event is always offered |
 | Inbound call routing | `X-GSM-From` and `X-GSM-To`, both strict `+E.164`; R-URI user equals `X-GSM-To` |
 | SMS routing | `X-SMS-From` and `X-SMS-To`, both strict `+E.164` |
@@ -480,7 +480,7 @@ keys gateways by id sees a reinstall as a new gateway.
 - Numbers are strict E.164: `+` followed by 8–15 digits.
 - SRTP is SDES-keyed and offered only over TLS. Over plain UDP the keys would be
   readable on the path, so SRTP stays off there by design.
-- Registration uses `Contact: ...;expires=120` and refreshes every 60 s. The NAT
+- Registration uses `Contact: ...;expires=600` and refreshes every 60 s. The NAT
   keepalive is a bare CRLF; OPTIONS is answered, not sent.
 - An initial INVITE without `m=audio` is refused with `488`; an in-dialog
   re-INVITE without SDP is still answered with our offer.

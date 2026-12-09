@@ -948,14 +948,14 @@ class SipClient(
          * How often to refresh the registration.
          *
          * Asterisk can restart without notifying the UDP client, and the
-         * configured maximum expiration is 120 seconds. Refresh every 60
+         * configured maximum expiration is 600 seconds. Refresh every 60
          * seconds so the contact is restored within one polling cycle and a
          * failed refresh is detected promptly.
          *
-         * The interval intentionally does not rely on the 3600-second
+         * The interval intentionally does not rely on the 600-second
          * expiration advertised by the original registrar. This gateway is a
          * single local endpoint, so frequent authenticated refreshes avoid a
-         * stale contact without depending on an old 30-minute assumption.
+         * stale contact without depending on an old 5-minute assumption.
          */
         private const val REREGISTER_INTERVAL_MS = 60 * 1000L
 

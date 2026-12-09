@@ -732,13 +732,11 @@ class GatewayService : Service() {
             Log.w(TAG, "Dropping queued SMS ${sms.id}: from/to must be +E.164")
             return 400
         }
-        val configuredOwn = ownNumberForSub(sms.subId)
-        val target = sms.to.ifEmpty { configuredOwn }.ifEmpty { cfgUser }
-        val targetUri = "sip:$target@$cfgServer"
+        val targetUri = "sip:$cfgUser@$cfgServer"
         val headers = mutableListOf(
             "X-SMS-Id: ${sms.id}",
             "X-SMS-From: ${sms.from}",
-            "X-SMS-To: $target",
+            "X-SMS-To: ${sms.to}",
             "X-SMS-Received: ${smsTimeFormat.format(java.util.Date(sms.receivedAt))}",
             "X-SMS-Parts: ${sms.parts}"
         )
@@ -1008,27 +1006,6 @@ class GatewayService : Service() {
     }
 
     /**
-     * The gateway's own number for the SIM that carried this message.
-     *
-     * With one SIM this is just own_number.  With more than one it has to be
-     * the number of the SIM the message actually arrived on or left by, or
-     * the server maps it to the wrong assistant -- both SIMs reach the same
-     * gateway, and only the number distinguishes them.  Falls back to the
-     * single legacy value whenever the SIM cannot be resolved.
-     */
-    private fun ownNumberForSub(subId: Int): String {
-        val prefs = Storage.prefs(this)
-        val fallback = prefs.getString("own_number", "")?.trim().orEmpty()
-        if (subId < 0) return fallback
-        val slot = runCatching {
-            getSystemService(android.telephony.SubscriptionManager::class.java)
-                ?.getActiveSubscriptionInfo(subId)?.simSlotIndex
-        }.getOrNull() ?: return fallback
-        return prefs.getString("own_number_slot_$slot", "")?.trim()
-            ?.ifEmpty { null } ?: fallback
-    }
-
-    /**
      * Clear the unread state on the default SMS app's copy of inbound
      * messages.
      *
@@ -1079,8 +1056,6 @@ class GatewayService : Service() {
             broadcastLog("SMS report $event for ${sms.id} deferred — not registered")
             return false
         }
-        val prefs = Storage.prefs(this)
-        val own = ownNumberForSub(sms.subId).ifEmpty { cfgUser }
         val source = sms.from
         if (!OwnNumber.isE164(source) || !OwnNumber.isE164(sms.to)) {
             Log.w(TAG, "Not sending report ${sms.id}: from/to must be +E.164")
@@ -1125,7 +1100,7 @@ class GatewayService : Service() {
         // still JSON for anyone who wants to parse it, but every field is in
         // an X-SMS-* header too, so PJSIP_HEADER(read,...) alone is enough.
         val code = sip.sendSipMessage(
-            targetUri = "sip:$own@$cfgServer",
+            targetUri = "sip:$cfgUser@$cfgServer",
             fromUser = cfgUser,
             body = body,
             extraHeaders = headers,
