@@ -92,6 +92,14 @@ fi
 # read-only before overlays, so it cannot be hidden there.  Ask pm where it
 # is, and match on the APK — an empty leftover directory used to fake a
 # successful hide for a package still running from the APEX.
+#
+# SDM845 (OnePlus 6T) reads the call over raw PCMs, not AudioRecord, so the
+# permission manager can stay: hiding it would only take away UI this phone
+# does not need to lose.
+if [ "$(getprop ro.board.platform)" = "sdm845" ]; then
+    ui_print "- PermissionController: left alone (SDM845 captures over raw PCMs)"
+    PC_HIDDEN=false
+else
 PC_REAL=$(pm path com.android.permissioncontroller 2>/dev/null | head -1 | sed 's/^package://')
 case "$PC_REAL" in
     /apex/*)
@@ -141,6 +149,7 @@ case "$PC_REAL" in
             ui_print "- PermissionController not found; nothing to hide"
         ;;
 esac
+fi
 
 # ── Set permissions ───────────────────────────────────
 set_perm_recursive $MODPATH 0 0 0755 0644

@@ -19,6 +19,11 @@ import android.util.Log
 data class DeviceProfile(
     val name: String,
 
+    /** Samsung CVH1 hands the call route to the stock HAL, driven by the
+     *  `g_call_forwarding_enable` parameter instead of mixer commands.  See
+     *  A10Bridge.kt and RtpSession's A10 capture path. */
+    val a10Bridge: Boolean = false,
+
     // ── Mixer commands (executed via RootShell) ──
 
     /** Shell command to set up audio bridge (mute speaker, mute mic,
@@ -499,6 +504,12 @@ data class DeviceProfile(
             val chip = "$platform $socModel $board $socMachine"
 
             return when {
+                // Samsung Galaxy A10 on the stock firmware the CALLFWD route
+                // is verified against.  Matched before the generic Samsung
+                // rules, which would otherwise claim it.
+                A10Bridge.matches(Build.MODEL, Build.DEVICE, Build.HARDWARE, Build.DISPLAY) ->
+                    a10Cvh1()
+
                 // Exynos 9820
                 chip.contains("exynos9820") || board.contains("exynos9820") ||
                     hw.contains("exynos") && model.contains("sm-g970") ->
@@ -512,6 +523,10 @@ data class DeviceProfile(
                 } || device == "sirius" || socId == "360" ||
                     socMachine.contains("sdm710") || socMachine.contains("sdm670") ->
                     sdm710()
+
+                // Snapdragon 845 with WCD9340 (tavil) — OnePlus 6/6T.
+                platform == "sdm845" || board.contains("sdm845") ||
+                    socMachine.contains("sdm845") -> sdm845()
 
                 // Qualcomm SM6150/SM7150 with the WCD9375 codec.  soc0 is the
                 // authority: on this line machine reads "SM6150" outright, and
@@ -544,6 +559,10 @@ data class DeviceProfile(
                         Build.FINGERPRINT.lowercase().contains("lemonades")
                     ) ->
                     kona()
+
+                // Motorola Edge+ 2023 / Snapdragon 8 Gen 2 (SM8550)
+                platform == "kalama" || socModel.contains("sm8550") ->
+                    kalama()
 
                 // Generic Qualcomm — try incall_music, skip codec-specific controls
                 hw.contains("qcom") || hw.contains("qualcomm") ||
@@ -1111,6 +1130,63 @@ data class DeviceProfile(
             appopsPropagationMs = 300,
         )
 
+        /** Snapdragon 845 / WCD9340 — OnePlus 6T (fajita), LineageOS 22.2.
+         *
+         *  The audio policy has no incall_music_uplink mixPort, so the HAL is
+         *  left out and the call is reached over two PCMs it does not open:
+         *    agent -> caller: MultiMedia2 (pcm1) -> Incall_Music -> modem uplink
+         *    caller -> agent: VOC_REC_DL -> MultiMedia9 (pcm27)
+         *  Both verified on a live VoLTE call with an echo line (2026-12-13).
+         *
+         *  The handset's mic (DEC7/DEC8) and earpiece (RX0) are turned down in
+         *  the codec, outside the DSP, so neither tap is affected.
+         *
+         *  SIM slot 1 only.  It uses VoiceMMode1 = Incall_Music; a
+         *  slot 2 call uses VoiceMMode2 and needs Incall_Music_2. */
+        private const val SDM845_LOCAL_MUTE = "tinymix 'DEC7 Volume' 0; " +
+            "tinymix 'DEC8 Volume' 0; tinymix 'RX0 Digital Volume' 0"
+        private const val SDM845_LOCAL_UNMUTE = "tinymix 'DEC7 Volume' 84; " +
+            "tinymix 'DEC8 Volume' 84; tinymix 'RX0 Digital Volume' 84"
+
+        fun sdm845() = DeviceProfile(
+            name = "SDM845 (WCD9340)",
+            rootPcm = RootPcmRoute(
+                card = 0,
+                playDevice = 1,
+                captureDevice = 27,
+                setupCmd = "tinymix 'Voc Rec Config' 2; " +
+                    "tinymix 'MultiMedia9 Mixer VOC_REC_UL' 0 0; " +
+                    "tinymix 'MultiMedia9 Mixer VOC_REC_DL' 1 1; " +
+                    "tinymix 'Incall_Music Audio Mixer MultiMedia2' 1 1",
+                connectCmd = SDM845_LOCAL_MUTE,
+                disconnectCmd = SDM845_LOCAL_UNMUTE,
+                teardownCmd = "tinymix 'Incall_Music Audio Mixer MultiMedia2' 0 0; " +
+                    "tinymix 'MultiMedia9 Mixer VOC_REC_DL' 0 0; " +
+                    "tinymix 'Voc Rec Config' 1",
+            ),
+            mixerSetupCmd = "",
+            mixerRestoreCmd = SDM845_LOCAL_UNMUTE,
+            mixerIncallMusicCmd = "",
+            mixerVerifyCmd = "echo -n 'Incall='; tinymix 'Incall_Music Audio Mixer MultiMedia2' 2>&1; " +
+                "echo -n 'DL='; tinymix 'MultiMedia9 Mixer VOC_REC_DL' 2>&1; " +
+                "echo -n 'Mic='; tinymix 'DEC7 Volume' 2>&1; " +
+                "echo -n 'Ear='; tinymix 'RX0 Digital Volume' 2>&1",
+            musicVolPercent = 20,
+            captureGain = 1,
+            playbackGain = 1,
+            noiseGateThreshold = 0,
+            echoGateThreshold = 300,
+            doubleTalkRatio = 1.5f,
+            playbackLeaksIntoCapture = false,
+            silenceFallback = false,
+            playbackFadeIn = false,
+            requireSpeakerMode = false,
+            incallMusicParam = "",
+            voiceDownlinkWorks = false,
+            routeChangeDelayMs = 0,
+            appopsPropagationMs = 300,
+        )
+
         /** Snapdragon 865 / kona, checked on a OnePlus 9R (lemonades, Lineage 24).
          *
          *  genericQualcomm left the track mono, so AudioPolicy could not match
@@ -1196,6 +1272,36 @@ data class DeviceProfile(
             appopsPropagationMs = 300,
         )
 
+        /**
+         * Motorola Edge+ 2023 — Snapdragon 8 Gen 2 (Kalama / SM8550).
+         *
+         * Uses Android's dedicated incall_music_uplink output route.
+         * No Kona-specific mixer controls: those controls are not present
+         * on the Kalama audio HAL.
+         */
+        fun kalama() = DeviceProfile(
+            name = "Kalama (SM8550)",
+            mixerSetupCmd = "",
+            mixerRestoreCmd = "",
+            mixerIncallMusicCmd = "",
+            mixerVerifyCmd = "",
+            musicVolPercent = 100,
+            captureGain = 1,
+            playbackGain = 1,
+            noiseGateThreshold = 350,
+            echoGateThreshold = 300,
+            doubleTalkRatio = 1.5f,
+            requireSpeakerMode = true,
+            incallMusicParam = "incall_music_enabled",
+            voiceDownlinkWorks = true,
+            playbackToTelephonyTx = true,
+            incallMusicBeforeTrack = true,
+            playbackStereo = true,
+            playbackLowLatency = false,
+            routeChangeDelayMs = 500,
+            appopsPropagationMs = 300,
+        )
+
         /** Generic Qualcomm device — tries incall_music, generic controls */
         fun genericQualcomm() = DeviceProfile(
             name = "Generic Qualcomm",
@@ -1228,6 +1334,30 @@ data class DeviceProfile(
             requireSpeakerMode = true,
             incallMusicParam = "incall_music_enabled",
             voiceDownlinkWorks = false,
+            routeChangeDelayMs = 500,
+            appopsPropagationMs = 300,
+        )
+
+        // The stock audio HAL owns CALLFWD and its mixer paths. No raw mixer writes.
+        fun a10Cvh1() = DeviceProfile(
+            name = "Galaxy A10 CVH1 (Samsung CALLFWD)",
+            mixerSetupCmd = "",
+            mixerRestoreCmd = "",
+            mixerIncallMusicCmd = "",
+            mixerVerifyCmd = "",
+            musicVolPercent = 20,
+            captureGain = 1,
+            playbackGain = 1,
+            noiseGateThreshold = 0,
+            echoGateThreshold = 300,
+            doubleTalkRatio = 1.5f,
+            requireSpeakerMode = false,
+            incallMusicParam = "",
+            voiceDownlinkWorks = true,
+            playbackLeaksIntoCapture = false,
+            primeCaptureBeforePlayback = false,
+            silenceFallback = false,
+            a10Bridge = true,
             routeChangeDelayMs = 500,
             appopsPropagationMs = 300,
         )

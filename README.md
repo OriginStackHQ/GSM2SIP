@@ -80,6 +80,9 @@ Acceptable Here`.  PCMU (payload 0) is not implemented and is never offered.
 | Samsung Galaxy S10e (`beyond0lte`) | Exynos 9820, CS47L93 | digital, played into the ABOX in place of the mic | digital, tapped off the ABOX downlink | **working** on LineageOS 23.2, with `abox_pos.ko` |
 | Nokia 6.1 Plus (`sdm636`) | Qualcomm Snapdragon 636/660 | no path | digital | not usable |
 | OnePlus 9R (`lemonades`) | Qualcomm SM8250 (`kona`) | digital, via `incall_music` → `Telephony Tx` | digital, via `VOICE_DOWNLINK` / `VOC_REC_DL` | both directions verified on LineageOS 24; see [kona](#oneplus-9r-kona) |
+| OnePlus 6T (`fajita`) | Qualcomm SDM845, WCD9340 | digital, via `Incall_Music` (PCM over root) | digital, via `VOC_REC_DL` (PCM over root) | both directions verified on LineageOS 22.2 over VoLTE, SIM slot 1 only; see [sdm845](#oneplus-6t-sdm845) |
+| Motorola Edge+ 2023 | Qualcomm SM8550 (`kalama`), Snapdragon 8 Gen 2 | digital, via `incall_music_uplink` → `Telephony Tx` | digital, via `VOICE_DOWNLINK` | contributed; two-way audio reported working on LineageOS 22, not verified here |
+| Samsung Galaxy A10 (`a10`, SM-A105FN) | Exynos 7884 (`exynos7884b`) | Samsung CALLFWD audio route | `VOICE_DOWNLINK` | contributed; outbound calls verified on stock Android 11, `A105FNXXS8CVH1` |
 
 **The Redmi Note 7 Pro is the reference device and works fully**: G.722 wideband
 in both directions, entirely through the modem, with the handset's own microphone
@@ -164,6 +167,8 @@ What has actually been checked so far:
 | Galaxy S10e | Exynos 9820 | LineageOS 23.2 | working with `abox_pos.ko`, verified on a live call |
 | POCO C65 | MediaTek Helio G99 (mt6768) | Xiaomi (Android 15) | policy exposes an `incall_music` port; unrooted, so undetermined |
 | OnePlus 9R | SM8250 (kona) | LineageOS 24 | both directions verified on a live call |
+| OnePlus 6T | SDM845 | LineageOS 22.2 | inbound and outbound calls verified over VoLTE, two-way audio |
+| Motorola Edge+ 2023 | SM8550 (kalama) | LineageOS 22 | contributed; two-way audio reported working, no mixer controls needed |
 
 ### OnePlus 9R (kona)
 
@@ -196,6 +201,39 @@ still needs a `DeviceProfile` entry: the mixer names are generic, the front-end
 the playback track lands on is not, and the `Mixer BEFORE/AFTER` lines logged
 around each call show which one it is.  An unrecognised Qualcomm device falls
 back to `genericQualcomm()`.
+
+### OnePlus 6T (SDM845)
+
+The 6T's audio policy has no `incall_music_uplink` mixPort, so the HAL is left
+out and the call is reached over two PCMs it never opens: agent → caller on
+`MultiMedia2` (PCM1) through `Incall_Music` into the modem uplink, and
+caller → agent on `VOC_REC_DL` through `MultiMedia9` (PCM27). Both were
+verified on a live VoLTE call. The handset's mic (`DEC7`/`DEC8`) and earpiece
+(`RX0`) are turned down in the codec, outside the DSP, so neither tap is
+affected. SIM slot 1 only: it uses `VoiceMMode1` = `Incall_Music`, while a
+slot 2 call uses `VoiceMMode2` and would need `Incall_Music_2`.
+
+Any SDM845 phone picks this profile up through `ro.board.platform` or
+`Build.BOARD`; only the 6T is tested. Because capture runs over raw PCMs
+rather than `AudioRecord`, the Magisk module leaves PermissionController alone
+on this chip — see [Magisk Module](#magisk-module).
+
+### Motorola Edge+ 2023 (Kalama)
+
+Snapdragon 8 Gen 2 (`kalama` / SM8550) uses Android's dedicated
+`incall_music_uplink` output route, with no Kona-specific mixer controls: those
+do not exist on the Kalama audio HAL. Contributed and reported working on
+LineageOS 22, not verified here.
+
+### Samsung Galaxy A10 (Exynos 7884)
+
+The A10 profile matches only the tested stock firmware. It waits for Samsung to
+confirm the call audio route before opening downlink capture, and releases
+capture before restoring the route: an earlier build could crash the Samsung
+audio service while capture was reading during a route change. Media volume
+controls the gain of the injected speech, so the profile temporarily raises it
+during the bridge and restores the previous level at teardown. Incoming cellular
+calls and other A10 variants and firmware builds need hardware verification.
 
 ### Which profile gets selected
 
@@ -278,6 +316,45 @@ back to the HAL, which on this phone means no call audio).
   the Android SDK with platform `android-34` and build-tools `36.0.0` (AGP 9.0's
   default - it is not declared in the build file). Gradle 9.7.1 and AGP 9.0.0
   are resolved by the wrapper, so no local Gradle install is needed.
+
+## What's new in 1.4.20
+
+- **New device:** OnePlus 6T (`fajita`, Snapdragon 845 / WCD9340), on LineageOS
+  22.2 over VoLTE, SIM slot 1 (#53, @sandeepkaza). Other SDM845 phones pick the
+  same profile up; they are untested.
+- **Root PCM capture no longer wedges the audio DSP:** capture is stopped with
+  SIGINT, by pid, so `tinycap` closes the PCM itself instead of being killed
+  with it open. Killing it left the AoC driver unable to stop the stream
+  (`fail to STOP stream`), and every later call was silent from the caller's
+  side until the DSP was reset (#55, @JoshRodd).
+- **The gateway follows a VPN that comes up after it:** the network callback no
+  longer excludes VPNs, so after a reboot the tunnel address replaces the Wi-Fi
+  address in the SIP and SDP headers (#54, @sandeepkaza).
+- **Digest authentication** answers `qop=auth` with a monotonic nonce count,
+  reads quoted values containing commas, and follows the server's
+  `algorithm` (`MD5`, `MD5-sess`, `SHA-256`, `SHA-256-sess`), so servers that
+  insist on `qop` or a stronger hash no longer reject the REGISTER (#33).
+
+## What's new in 1.4.19
+
+- **New devices from contributors:**
+  - Motorola Edge+ 2023 (Snapdragon 8 Gen 2, `kalama`), on LineageOS 22 (#49, #50, @SoniX213).
+  - Samsung Galaxy A10 (SM-A105FN), outbound calls, on the stock `CVH1` firmware (#51, @gregyedlik).
+  - OnePlus 9R (`kona`), on LineageOS 24 (#34, @Vallefor).
+  - Xiaomi Mi 8 SE (SDM710/SDM670, TAS2557 smart-PA) (#42, @lossev1).
+- **Starts before the first unlock:** the gateway comes up at
+  `LOCKED_BOOT_COMPLETED`, with settings, SMS queues and the call log kept in
+  device-protected storage, and the `RECORD_AUDIO` app-op is read correctly
+  instead of being re-granted over a pinned mode (#37, #38, @arminsameti).
+- **SIP:** a 200 OK is retransmitted until the ACK arrives (#40), and the client
+  re-registers when the server's OPTIONS stop for three periods (#41, @bakwc).
+  The RTP socket binds to the port the SDP advertises (#35).
+- **Digest authentication** answers `qop=auth` and reads quoted values
+  containing commas; servers that insist on `qop` no longer reject the
+  REGISTER (#33).
+- **Magisk module:** on SDM845 the module leaves PermissionController in place,
+  since the call is captured over raw PCMs rather than `AudioRecord`; the
+  sepolicy rule is applied live when a phone's Magisk has no preinit partition.
 
 ## What's new in 1.4.18
 

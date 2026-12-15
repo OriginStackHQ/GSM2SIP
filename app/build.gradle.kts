@@ -24,8 +24,8 @@ android {
         // Poco X3 and Galaxy S10e are all unaffected.
         minSdk = 31
         targetSdk = 34
-        versionCode = 457
-        versionName = "1.4.18"
+        versionCode = 459
+        versionName = "1.4.20"
     }
 
     // A release build is signed with the same debug key the debug build uses.

@@ -759,6 +759,16 @@ class CallOrchestrator(
             override fun onRtpError(error: String) {
                 Log.e(TAG, "RTP error: $error")
                 listener?.onError("RTP: $error")
+                // The A10 route is only usable while the bridge is healthy;
+                // like a timeout, a broken audio path ends the call instead
+                // of leaving a dead leg to the GSM caller.
+                if (GsmCallManager.profile.a10Bridge) {
+                    synchronized(this@CallOrchestrator) {
+                        if (generation == gen && activeRtpSession === session) {
+                            tearDown("A10 audio path unavailable")
+                        }
+                    }
+                }
             }
             override fun onRtpTimeout() {
                 Log.w(TAG, "RTP timeout — no audio from Asterisk, tearing down")

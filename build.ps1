@@ -261,24 +261,27 @@ function Copy-AboxPos {
 }
 
 function Stamp-ModuleProp {
-    # Magisk Manager compares module.prop's versionCode against the installed
-    # module's to decide if a zip is an update, and never reads the APK's own
-    # versionCode -- so a stale one here silently ships the old priv-app.
+    # The module has its own version counter, so it lives in module.prop
+    # instead of being derived from the app's versionCode.  Magisk compares it
+    # with the installed module's to decide if a zip is an update, so bump it
+    # on every release.
     $gradlePath = Join-Path $ScriptDir "app\build.gradle.kts"
     $propPath = Join-Path $ScriptDir "magisk\module.prop"
 
-    $gradle = Get-Content $gradlePath -Raw
-    # Loud failure: a wrong versionCode is the exact bug this prevents.
-    if ($gradle -notmatch 'versionCode\s*=\s*(\d+)') {
-        throw "Could not read versionCode from $gradlePath"
+    $current = Get-Content $propPath
+    $vcLine = $current | Where-Object { $_ -match '^versionCode=\d+' } | Select-Object -First 1
+    if (-not $vcLine) {
+        throw "Could not read versionCode from $propPath"
     }
-    $versionCode = $Matches[1]
+    $versionCode = $vcLine -replace '^versionCode=', ''
+
+    $gradle = Get-Content $gradlePath -Raw
     if ($gradle -notmatch 'versionName\s*=\s*"([^"]+)"') {
         throw "Could not read versionName from $gradlePath"
     }
     $versionName = $Matches[1]
 
-    $stamped = Get-Content $propPath | ForEach-Object {
+    $stamped = $current | ForEach-Object {
         if ($_ -match '^versionCode=') { "versionCode=$versionCode" }
         elseif ($_ -match '^version=') { "version=v$versionName" }
         else { $_ }
@@ -289,7 +292,7 @@ function Stamp-ModuleProp {
         (($stamped -join "`n") + "`n"),
         (New-Object System.Text.UTF8Encoding $false)
     )
-    Write-Host "module.prop: version=v$versionName versionCode=$versionCode (from build.gradle.kts)"
+    Write-Host "module.prop: version=v$versionName versionCode=$versionCode (module counter)"
 }
 
 function Build-Magisk {

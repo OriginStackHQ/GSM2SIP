@@ -209,22 +209,23 @@ copy_abox_pos() {
     fi
 }
 
-# ── Stamp module.prop from the app version ───────────
+# ── Stamp module.prop version from the app ───────────
 #
-# Magisk Manager compares module.prop's versionCode against the installed
-# module's to decide if a zip is an update, and never reads the APK's own
-# versionCode -- so a stale one here silently ships the old priv-app.
+# The module has its own version counter, so it lives in module.prop instead
+# of being derived from the app's versionCode.  Magisk compares it with the
+# installed module's to decide if a zip is an update, so bump it on every
+# release.  The display version follows the app.
 stamp_module_prop() {
     local gradle="$SCRIPT_DIR/app/build.gradle.kts"
     local prop="$SCRIPT_DIR/magisk/module.prop"
 
     local vc vn
-    vc=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$gradle" | head -1)
+    vc=$(sed -n 's/^versionCode=\([0-9][0-9]*\).*/\1/p' "$prop" | head -1)
     vn=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$gradle" | head -1)
 
-    # Loud failure: a wrong versionCode is the exact bug this prevents.
+    # Loud failure: a missing counter would ship a zip Magisk cannot compare.
     if [ -z "$vc" ] || [ -z "$vn" ]; then
-        echo "ERROR: could not read versionCode/versionName from $gradle" >&2
+        echo "ERROR: could not read module versionCode or app versionName" >&2
         exit 1
     fi
 
@@ -242,7 +243,7 @@ stamp_module_prop() {
         esac
     done < "$prop" > "$tmp"
     mv "$tmp" "$prop"
-    echo "module.prop: version=v$vn versionCode=$vc (from build.gradle.kts)"
+    echo "module.prop: version=v$vn versionCode=$vc (module counter)"
 }
 
 build_magisk() {

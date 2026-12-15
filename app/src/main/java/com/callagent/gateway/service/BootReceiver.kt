@@ -7,6 +7,7 @@ import android.util.Log
 import com.callagent.gateway.RecordAudioOp
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.Storage
+import com.callagent.gateway.recoverA10Audio
 
 /**
  * Auto-starts the gateway service on device boot.
@@ -43,6 +44,12 @@ class BootReceiver : BroadcastReceiver() {
             // GatewayService.startGateway() also grants it, but doing it
             // here gives extra lead time on cold boot before any call arrives.
             earlyPermissionSetup(context)
+
+            // A process killed mid-call can leave the A10 route flag or a
+            // raised media level behind.  Repair them after unlock (media
+            // volume is not readable before it) and before the gateway
+            // starts again.
+            if (!locked && !GatewayService.running) recoverA10Audio(context)
 
             val prefs = Storage.prefs(context)
             if (!prefs.getBoolean("autoconnect", true)) {

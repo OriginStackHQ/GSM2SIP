@@ -12,12 +12,15 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.callagent.gateway.A10Bridge
+import com.callagent.gateway.A10CaptureGate
 import com.callagent.gateway.DeviceProfile
 import com.callagent.gateway.RecordAudioOp
 import com.callagent.gateway.RootCapture
 import com.callagent.gateway.RootPcmRoute
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.Storage
+import com.callagent.gateway.a10Media
 import com.callagent.gateway.gsm.GsmCallManager
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -214,6 +217,154 @@ class RtpSession(
         fun onRtpStats(stats: String) {}  // Periodic detailed stats
     }
 
+    // ── Galaxy A10 / Samsung CVH1 route ──────────────────────────────────
+    // The stock HAL owns the call route and exposes it as one AudioManager
+    // parameter.  Capture waits until the route and both streams are live,
+    // because reading during the switch can crash the Samsung audio service.
+
+    @Volatile private var routeReady = false
+    @Volatile private var captureFrames = 0L
+    @Volatile private var outputFrames = 0L
+
+    private val a10Route by lazy {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val prefs = Storage.prefs(context, A10Bridge.PREFS)
+        A10Bridge(
+            {
+                running.get() && GsmCallManager.isCallActive &&
+                    am.mode == AudioManager.MODE_IN_CALL
+            },
+            { am.getParameters(A10Bridge.KEY) },
+            { parameter ->
+                if (parameter.endsWith("=true")) {
+                    check(prefs.edit().putBoolean(A10Bridge.PENDING, true).commit())
+                }
+                am.setParameters(parameter)
+                if (parameter.endsWith("=false") &&
+                    am.getParameters(A10Bridge.KEY) == A10Bridge.KEY + "=false"
+                ) {
+                    prefs.edit().remove(A10Bridge.PENDING).commit()
+                }
+            })
+    }
+
+    @Volatile private var a10Input: A10CaptureGate? = null
+
+    // Playback starts with silence.  Samsung must finish reconfiguring its
+    // input PCM before AudioRecord starts the HAL reader.
+    private fun prepareA10Input(record: AudioRecord) {
+        val input = A10CaptureGate(
+            a10Route,
+            { record.recordingState == AudioRecord.RECORDSTATE_STOPPED },
+            {
+                record.startRecording()
+                record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            },
+            {
+                try {
+                    if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+                } finally {
+                    record.release()
+                }
+            },
+            { frame, offset ->
+                record.read(frame, offset, frame.size - offset, AudioRecord.READ_NON_BLOCKING)
+            },
+            a10Media(context)
+        )
+        a10Input = input
+        if (!running.get()) input.close()
+    }
+
+    private fun captureA10() {
+        try {
+            val input = checkNotNull(a10Input)
+            val remote = InetAddress.getByName(remoteAddr)
+            val frame = ByteArray(captureRate / 50 * 2)
+            var offset = 0
+            while (running.get()) {
+                val n = input.read(frame, offset)
+                if (!running.get()) return
+                check(n >= 0 && n <= frame.size - offset) { "A10 read failed: $n" }
+                if (n == 0) {
+                    Thread.sleep(4)
+                    continue
+                }
+                offset += n
+                if (offset != frame.size) continue
+                offset = 0
+                captureFrames++
+                if (!routeReady) frame.fill(0)
+                rawCaptureRms = pcmRms(frame)
+                if (monitorTrack != null) lastCallerFrame = frame.copyOf()
+                gateEncodeAndSend(frame, frame.size, remote)
+            }
+        } catch (e: Exception) {
+            if (running.get()) {
+                routeReady = false
+                Log.e(TAG, "A10 capture failed", e)
+                listener?.onRtpError("A10 digital input failed")
+            }
+        }
+    }
+
+    private fun superviseA10() {
+        val start = android.os.SystemClock.elapsedRealtime()
+        try {
+            while (running.get() && (outputFrames < 5 ||
+                    !GsmCallManager.isCallActive ||
+                    android.os.SystemClock.elapsedRealtime() - start < 400)
+            ) {
+                if (android.os.SystemClock.elapsedRealtime() - start >= 6500) {
+                    error("streams unavailable")
+                }
+                Thread.sleep(50)
+            }
+            if (!running.get()) return
+            val input = checkNotNull(a10Input)
+            check(input.start()) { "Samsung activation or capture start failed" }
+            val inputStart = android.os.SystemClock.elapsedRealtime()
+            val outputAtSwitch = outputFrames
+            while (running.get() && (captureFrames < 5 || outputFrames - outputAtSwitch < 5)) {
+                check(android.os.SystemClock.elapsedRealtime() - inputStart < 2000) {
+                    "A10 streams unavailable"
+                }
+                Thread.sleep(10)
+            }
+            if (!running.get()) return
+            check(input.enableMedia()) { "A10 route or media level unavailable" }
+            Log.i(TAG, "A10 media verified at ${com.callagent.gateway.A10Media.TARGET}/15")
+            routeReady = true
+            Log.i(TAG, "A10 CALLFWD ready: route verified before capture, both streams live")
+            listener?.onRtpStats("A10 digital route enabled")
+            var lastInput = captureFrames
+            var lastOutput = outputFrames
+            var stalled = 0
+            while (running.get()) {
+                Thread.sleep(750)
+                if (!running.get()) break
+                check(a10Route.healthy()) { "Samsung route lost" }
+                stalled = if (lastInput == captureFrames || lastOutput == outputFrames) {
+                    stalled + 1
+                } else {
+                    0
+                }
+                lastInput = captureFrames
+                lastOutput = outputFrames
+                check(stalled < 6) { "audio stream stalled" }
+            }
+        } catch (e: Exception) {
+            if (running.get()) {
+                routeReady = false
+                Log.e(TAG, "A10 audio bridge failed", e)
+                listener?.onRtpError("A10 digital route failed")
+            }
+        } finally {
+            routeReady = false
+            if (a10Input?.close() == false) Log.e(TAG, "A10 route restoration pending")
+        }
+    }
+
     fun start() {
         if (running.getAndSet(true)) return
         stopNotified.set(false)
@@ -233,7 +384,19 @@ class RtpSession(
             return
         }
 
-        if (!initAudio()) {
+        if (profile.a10Bridge) {
+            val ready = try {
+                initAudio() && running.get()
+            } catch (e: Exception) {
+                Log.e(TAG, "A10 audio initialization failed", e)
+                false
+            }
+            if (!ready) {
+                listener?.onRtpError("A10 audio route unavailable")
+                stop()
+                return
+            }
+        } else if (!initAudio()) {
             running.set(false)
             return
         }
@@ -252,9 +415,14 @@ class RtpSession(
         workers = listOf(
             loopThread("RTP-Recv-$localPort") { receiveLoop() },
             loopThread("RTP-Play-$localPort") { playbackLoop() },
-            loopThread("RTP-Capt-$localPort") { captureInitAndLoop() },
+            loopThread("RTP-Capt-$localPort") {
+                if (profile.a10Bridge) captureA10() else captureInitAndLoop()
+            },
             loopThread("RTP-Timeout-$localPort") { timeoutLoop() }
         )
+        if (profile.a10Bridge) {
+            workers = workers + loopThread("A10-route") { superviseA10() }
+        }
         workers.forEach { it.start() }
 
         listener?.onRtpStarted()
@@ -333,6 +501,11 @@ class RtpSession(
         // telephony-rx PCM carries the caller with no AudioRecord open.  The
         // search in captureInitAndLoop opens one if root capture fails.
         if (profile.rootCapture != null) configs.clear()
+        // A10 reads the caller only: the stock HAL mixes nothing else into
+        // VOICE_DOWNLINK, and any other source would fight its route switch.
+        if (profile.a10Bridge) {
+            configs.removeAll { it.source != MediaRecorder.AudioSource.VOICE_DOWNLINK }
+        }
 
         // No appops assertion and no propagation sleep here.  CallOrchestrator
         // .startRtp() runs the very same grant sequence synchronously
@@ -373,14 +546,23 @@ class RtpSession(
             }
         }
 
+        // The A10 bridge needs a live AudioRecord on VOICE_DOWNLINK that it
+        // starts itself, once the Samsung route is confirmed.
+        if (profile.a10Bridge && record == null) return false
+
         if (record != null) {
-            capture = AudioRecordSource(record, audioSourceName)
+            if (profile.a10Bridge) {
+                prepareA10Input(record)
+            } else {
+                capture = AudioRecordSource(record, audioSourceName)
+            }
             audioSessionId = record.audioSessionId
             captureRate = usedRate
 
             // Diagnostic sweep — off unless explicitly enabled, see
-            // audioDiagnosticsEnabled().
-            if (audioDiagnosticsEnabled()) logCaptureDiagnostics(record)
+            // audioDiagnosticsEnabled().  The A10 recorder is not started yet,
+            // so there is nothing for the sweep to see.
+            if (!profile.a10Bridge && audioDiagnosticsEnabled()) logCaptureDiagnostics(record)
         }
 
         // Minimum buffer for lowest latency.  incall_music injects
@@ -486,7 +668,7 @@ class RtpSession(
         Log.i(TAG, "Audio init: playRate=$playbackRate playUsage=$playbackUsageName " +
             "playBuf=${grantedFrames}f/${grantedMs}ms (asked=$playBufSize min=$minPlayBuf " +
             "lowLatency=${profile.playbackLowLatency}) ch=$playbackChannels " +
-            "capture=${if (capture != null) audioSourceName else "deferred"} profile=${profile.name}")
+            "capture=${if (capture != null || a10Input != null) audioSourceName else "deferred"} profile=${profile.name}")
         return true
     }
 
@@ -806,6 +988,9 @@ class RtpSession(
             }
             configs.add(SourceConfig(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 8000))
         }
+        if (profile.a10Bridge) {
+            configs.removeAll { it.source != MediaRecorder.AudioSource.VOICE_DOWNLINK }
+        }
         return configs.filterNot { it.source in silentSourceIds }
     }
 
@@ -863,6 +1048,11 @@ class RtpSession(
         // and so never became running.  A caller waiting on the stopped
         // callback would otherwise wait out its own timeout.
         val wasRunning = running.getAndSet(false)
+        routeReady = false
+        // Restore the Samsung flag even when start() is tearing itself down.
+        if (profile.a10Bridge && a10Input?.close() == false) {
+            Log.e(TAG, "A10 route restoration failed, verify Samsung audio flag")
+        }
         // Put the in-call HAL parameters back here as well as in
         // GsmCallManager.restoreAudio(): that one is skipped when the
         // InCallService is already gone, which would leave the handset's mic and
@@ -1810,6 +2000,7 @@ class RtpSession(
                 if (encoded == null) {
                     // Write silence to keep AudioTrack fed and prevent underruns.
                     writePlaybackOut(track, silenceFrame)
+                    if (profile.a10Bridge) outputFrames++
                     underruns++
                     playbackRms = 0
                     currentPlaybackActive = false
@@ -1876,7 +2067,7 @@ class RtpSession(
                     }
                 }
 
-                if (agentMuted) {
+                if (agentMuted || (profile.a10Bridge && !routeReady)) {
                     // Zero before both the modem and the monitor, so someone
                     // listening in hears the mute take effect rather than
                     // audio the caller is no longer getting.
@@ -1888,6 +2079,7 @@ class RtpSession(
                 val out = if (playbackChannels == 2) monoToStereo(pcm) else pcm
                 writePlaybackOut(track, out)
                 playbackFrames++
+                if (profile.a10Bridge) outputFrames++
             } catch (e: InterruptedException) {
                 break
             } catch (e: Exception) {

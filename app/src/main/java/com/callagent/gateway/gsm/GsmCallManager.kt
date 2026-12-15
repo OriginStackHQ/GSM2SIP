@@ -676,6 +676,9 @@ object GsmCallManager {
             // the actual volume without ever saying the set was refused.
             Log.w(TAG, "Voice-call volume set denied: ${e.message}")
         }
+        // The verified A10 bridge owns music volume, including during the
+        // delayed enforcement pass. Leave non-bridged media untouched.
+        if (profile.a10Bridge) return
         // Music stream controls incall_music injection level into
         // the modem uplink.  Lower value = quieter speaker + quieter
         // agent voice for the GSM caller.
